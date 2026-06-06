@@ -45,8 +45,16 @@ class MessageQueue {
                 this._doSend(seq);
             } else {
                 this.pending.delete(seq);
+                const relayPeerCount = this.peer.storeAndForward(item.target, item.message);
+                this.peer.emit('send-error', {
+                    target: item.target,
+                    reason: relayPeerCount > 0
+                        ? 'Peer đích không ACK. Đã chuyển sang Store-and-Forward trên mạng.'
+                        : 'Peer đích không ACK. Đã lưu vào peer ảo cục bộ (Store-and-Forward).',
+                    clientMsgId: item.message.clientMsgId || null
+                });
                 item.reject(new Error(`Gửi tin nhắn #${seq} thất bại sau ${MAX_RETRIES} lần thử.`));
-                logger.error(`❌ Lỗi: Gửi tin nhắn #${seq} thất bại sau ${MAX_RETRIES} lần thử.`);
+                logger.error(`❌ Lỗi: Gửi tin nhắn #${seq} thất bại sau ${MAX_RETRIES} lần thử. Đã fallback sang Store-and-Forward.`);
             }
         }, ACK_TIMEOUT);
     }
@@ -70,6 +78,14 @@ class MessageQueue {
             if (item.target === peerId) {
                 clearTimeout(item.timer);
                 this.pending.delete(seq);
+                const relayPeerCount = this.peer.storeAndForward(item.target, item.message);
+                this.peer.emit('send-error', {
+                    target: item.target,
+                    reason: relayPeerCount > 0
+                        ? 'Peer ngắt kết nối khi đang chờ ACK. Đã chuyển sang Store-and-Forward trên mạng.'
+                        : 'Peer ngắt kết nối khi đang chờ ACK. Đã lưu vào peer ảo cục bộ (Store-and-Forward).',
+                    clientMsgId: item.message.clientMsgId || null
+                });
                 item.reject(new Error(`Peer ${peerId} ngắt kết nối.`));
             }
         }

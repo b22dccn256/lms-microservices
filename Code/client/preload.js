@@ -2,7 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('p2pAPI', {
     // Gửi dữ liệu (Promise)
-    sendDm: (peerId, msg) => ipcRenderer.invoke('send-dm', peerId, msg),
+    sendDm: (peerId, msg, clientMsgId) => ipcRenderer.invoke('send-dm', peerId, msg, clientMsgId),
     joinRoom: (roomId) => ipcRenderer.invoke('join-room', roomId),
     leaveRoom: (roomId) => ipcRenderer.invoke('leave-room', roomId),
     createRoom: (roomName) => ipcRenderer.invoke('create-room', roomName),

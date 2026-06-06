@@ -15,6 +15,7 @@ const chatData = {};
 
 // Danh sách peers và phòng
 const knownPeers = new Set();
+const peerStatuses = new Map(); // peerId -> { status: 'online'|'offline', lastSeen }
 const joinedRooms = new Map(); 
 const mutedRooms = new Set(); // Muted room keys
 
@@ -65,9 +66,16 @@ document.addEventListener('DOMContentLoaded', () => {
     const refreshKnownPeers = async () => {
         const users = await window.p2pAPI.getUsers();
         knownPeers.clear();
+        peerStatuses.clear();
         users.forEach(u => {
             const peerId = u.id || u;
-            if (peerId && peerId !== myNodeId) knownPeers.add(peerId);
+            if (peerId && peerId !== myNodeId) {
+                knownPeers.add(peerId);
+                peerStatuses.set(peerId, {
+                    status: u.status || 'online',
+                    lastSeen: u.lastSeen || null
+                });
+            }
         });
         updateSidebar();
         updateRightPanel();
@@ -169,7 +177,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // Room chat không có ACK, nhưng vẫn check lỗi bootstrap offline
             updateMessageStatus(currentActiveChat, seq, success === false ? 'error' : 'sent');
         } else {
-            const success = await window.p2pAPI.sendDm(currentActiveChat, msgText);
+            const success = await window.p2pAPI.sendDm(currentActiveChat, msgText, seq);
             if (success) {
                 updateMessageStatus(currentActiveChat, seq, 'read');
             } else {
@@ -194,6 +202,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // 3. Lắng nghe các event từ Backend
     window.p2pAPI.onPeerDiscovered((data) => {
         knownPeers.add(data.peerId);
+        peerStatuses.set(data.peerId, { status: 'online', lastSeen: Date.now() });
         updateSidebar();
         updateRightPanel();
         
@@ -207,7 +216,14 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     window.p2pAPI.onPeerDisconnected((peerId) => {
-        knownPeers.delete(peerId);
+        if (peerId && peerId !== myNodeId) {
+            knownPeers.add(peerId); // giữ peer trong danh bạ để vẫn click chat được
+            const current = peerStatuses.get(peerId) || {};
+            peerStatuses.set(peerId, {
+                status: 'offline',
+                lastSeen: current.lastSeen || Date.now()
+            });
+        }
         updateSidebar();
         updateRightPanel();
         
@@ -249,6 +265,9 @@ document.addEventListener('DOMContentLoaded', () => {
             // Tự động thêm người lạ vào danh sách nếu họ nhắn tin cho mình
             if (!knownPeers.has(msg.from) && msg.from !== myNodeId) {
                 knownPeers.add(msg.from);
+            }
+            if (msg.from && msg.from !== myNodeId) {
+                peerStatuses.set(msg.from, { status: 'online', lastSeen: Date.now() });
             }
 
             if (!chatData[chatId]) chatData[chatId] = [];
@@ -292,11 +311,24 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
 
-    // Lưu ý: ACK event không cần xử lý riêng vì đã dùng await sendDm() ở trên
-    // Giữ listener để tương thích nếu cần mở rộng sau
     window.p2pAPI.onMessageAck((data) => {
-        // data: { seq, from } — hiện tại không dùng vì đã xử lý qua await
-        console.log(`[ACK] Received for seq=${data.seq} from=${data.from}`);
+        // data: { seq, from, clientMsgId }
+        // Hỗ trợ đổi trạng thái cho tin nhắn gửi lúc peer kia offline (ACK đến muộn)
+        if (data && data.clientMsgId && chatData[data.from]) {
+            updateMessageStatus(data.from, data.clientMsgId, 'read');
+            return;
+        }
+
+        // Fallback: nếu không có clientMsgId thì đổi tin lỗi gần nhất về read
+        if (data && data.from && chatData[data.from]) {
+            const msgs = chatData[data.from];
+            for (let i = msgs.length - 1; i >= 0; i--) {
+                if (msgs[i].isMine && msgs[i].status === 'error') {
+                    updateMessageStatus(data.from, msgs[i].seq, 'read');
+                    break;
+                }
+            }
+        }
     });
 
     window.p2pAPI.onBootstrapStatus(updateBootstrapStatus);
@@ -306,6 +338,10 @@ document.addEventListener('DOMContentLoaded', () => {
         // Tìm tất cả tin nhắn đang 'sending' trong chat tương ứng và đánh dấu lỗi
         const targetChatId = data.target === 'broadcast' ? 'NETWORK_BROADCAST' : data.target;
         if (targetChatId && chatData[targetChatId]) {
+            if (data.clientMsgId) {
+                updateMessageStatus(targetChatId, data.clientMsgId, 'error');
+                return;
+            }
             const msgs = chatData[targetChatId];
             let updated = false;
             for (let i = msgs.length - 1; i >= 0; i--) {
@@ -628,12 +664,14 @@ function updateSidebar() {
     knownPeers.forEach(peer => {
         const isActive = currentActiveChat === peer ? 'active' : '';
         const avatarSrc = window.LetterAvatar ? window.LetterAvatar.generate(peer, 40) : '';
+        const peerState = peerStatuses.get(peer) || { status: 'online' };
+        const isOnline = peerState.status !== 'offline';
         container.insertAdjacentHTML('beforeend', `
             <div class="chat-item ${isActive}" onclick="window.switchChat('${peer}', false)" style="cursor:pointer">
                 <img src="${avatarSrc}" class="chat-avatar" style="border-radius:50%">
                 <div class="chat-info">
                     <div class="chat-name">${peer}</div>
-                    <div class="chat-preview" style="color:green; font-size:12px;">Online</div>
+                    <div class="chat-preview" style="color:${isOnline ? 'green' : 'gray'}; font-size:12px;">${isOnline ? 'Online' : 'Offline'}</div>
                 </div>
             </div>
         `);
@@ -699,7 +737,8 @@ async function updateRightPanel() {
         // Direct chat — hiển thị thông tin peer
         if (rightPanelTitle) rightPanelTitle.textContent = 'Thông tin người dùng';
         const avatarSrc = window.LetterAvatar ? window.LetterAvatar.generate(currentActiveChat, 36) : '';
-        const isOnline = knownPeers.has(currentActiveChat);
+        const peerState = peerStatuses.get(currentActiveChat) || { status: 'offline' };
+        const isOnline = peerState.status !== 'offline';
         memberList.insertAdjacentHTML('beforeend', `
             <div class="member">
                 <img src="${avatarSrc}" class="avatar">
@@ -892,12 +931,13 @@ window.executeForward = async function(targetId, isGroup) {
             forwardedFrom: forwardingOriginalSender
         });
     } else {
-        const success = await window.p2pAPI.sendDm(targetId, payloadStr);
+        const localSeq = Date.now().toString();
+        const success = await window.p2pAPI.sendDm(targetId, payloadStr, localSeq);
         chatData[targetId].push({
             sender: myNodeId,
             text: forwardingMessageText,
             isMine: true,
-            seq: Date.now().toString(),
+            seq: localSeq,
             status: success ? 'read' : 'error',
             isEncrypted: true,
             ciphertext: 'Tin nhắn chuyển tiếp được tái mã hóa tự động.',

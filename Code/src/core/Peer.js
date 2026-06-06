@@ -21,6 +21,7 @@ class Peer extends EventEmitter {
         this.udpHandler = new UDPHandler(this);
         this.bootstrapClient = new BootstrapClient(this);
         this.knownPeers = new Set(); // Chống trùng lặp
+        this.onlinePeers = new Set(); // Peer đang online realtime
         this.peerTimestamps = new Map(); // Lưu thời gian tương tác cuối cùng
         this.peerSources = new Map();
         this.frozenPeers = new Set(); // Dùng để test giả lập đứt cáp mạng
@@ -73,6 +74,41 @@ class Peer extends EventEmitter {
         return message;
     }
 
+    storeAndForward(targetPeerId, outgoing) {
+        const relayMessage = {
+            type: 'STORE_AND_FORWARD',
+            from: this.id,
+            payload: {
+                target: targetPeerId,
+                message: outgoing
+            }
+        };
+
+        // Nhờ vả các peer đang kết nối
+        let relayPeerCount = 0;
+        this.tcpHandler.activeConnections.forEach((peerSocket) => {
+            if (!peerSocket.destroyed) {
+                relayPeerCount++;
+                peerSocket.write(JSON.stringify(relayMessage) + '\n');
+            }
+        });
+
+        // Không có relay peer thì tự lưu cục bộ (peer ảo)
+        if (relayPeerCount === 0) {
+            if (!this.relayQueue.has(targetPeerId)) this.relayQueue.set(targetPeerId, []);
+            const localQueue = this.relayQueue.get(targetPeerId);
+            const exists = localQueue.find((m) => m.id === outgoing.id);
+            if (!exists) {
+                localQueue.push(outgoing);
+                logger.info(`[Store-and-Forward][VirtualPeer] Không có peer trung gian. Lưu cục bộ 1 tin nhắn cho ${targetPeerId}.`);
+            }
+        } else {
+            logger.info(`[Store-and-Forward] Peer ${targetPeerId} offline. Đã nhờ ${relayPeerCount} peer giữ hộ.`);
+        }
+
+        return relayPeerCount;
+    }
+
     sendToPeer(targetPeerId, message) {
         // [ĐÃ SỬA CHUẨN P2P] Chặn gửi tin nhắn khi bootstrap server offline
         // if (!this.isBootstrapAlive) {
@@ -100,22 +136,14 @@ class Peer extends EventEmitter {
         if (!sentViaBootstrap) {
             // --- Store and Forward Logic ---
             logger.info(`[Store-and-Forward] Peer ${targetPeerId} offline. Nhờ các Peer khác giữ hộ tin nhắn!`);
-            const relayMessage = {
-                type: 'STORE_AND_FORWARD',
-                from: this.id,
-                payload: {
-                    target: targetPeerId,
-                    message: outgoing
-                }
-            };
-            // Nhờ vả bạn bè đang kết nối
-            this.tcpHandler.activeConnections.forEach((peerSocket) => {
-                if (!peerSocket.destroyed) peerSocket.write(JSON.stringify(relayMessage) + '\n');
-            });
+            const relayPeerCount = this.storeAndForward(targetPeerId, outgoing);
 
             this.emit('send-error', {
                 target: targetPeerId,
-                reason: 'Peer offline. Đã đẩy vào hàng đợi Store-and-Forward trên mạng.'
+                reason: relayPeerCount > 0
+                    ? 'Peer offline. Đã đẩy vào hàng đợi Store-and-Forward trên mạng.'
+                    : 'Peer offline. Đã lưu vào peer ảo cục bộ (Store-and-Forward).',
+                clientMsgId: outgoing.clientMsgId || null
             });
             return false;
         }
@@ -162,6 +190,7 @@ class Peer extends EventEmitter {
         if (peerId === this.id) return;
 
         this.peerTimestamps.set(peerId, Date.now());
+        this.onlinePeers.add(peerId);
         if (source) this.peerSources.set(peerId, source);
 
         if (!this.knownPeers.has(peerId)) {
@@ -203,6 +232,10 @@ class Peer extends EventEmitter {
     }
 
     onConnectionEstablished(peerId) {
+        this.knownPeers.add(peerId);
+        this.onlinePeers.add(peerId);
+        this.peerTimestamps.set(peerId, Date.now());
+
         // Chỉ khởi tạo trao đổi khóa nếu chưa có khóa của peer này
         if (!this.keyExchange.hasKey(peerId)) {
             this.keyExchange.initiate(peerId);
@@ -246,7 +279,8 @@ class Peer extends EventEmitter {
                     this.sendToPeer(msg.from, {
                         type: 'ACK',
                         from: this.id,
-                        seq: msg.seq
+                        seq: msg.seq,
+                        clientMsgId: msg.clientMsgId || null
                     });
                 }
                 return;
@@ -273,6 +307,7 @@ class Peer extends EventEmitter {
                 logger.discover(socketPeerId, "TCP_Handshake", "Auto");
                 this.emit('peer-discovered', { peerId: socketPeerId, source: 'TCP_Handshake' });
             }
+            this.onlinePeers.add(socketPeerId);
         }
 
         // Báo cho UI mọi tin nhắn ngoại trừ PING/PONG/ACK/KEY_EXCHANGE nội bộ
@@ -350,7 +385,8 @@ class Peer extends EventEmitter {
                     this.sendToPeer(msg.from, {
                         type: 'ACK',
                         from: this.id,
-                        seq: msg.seq
+                        seq: msg.seq,
+                        clientMsgId: msg.clientMsgId || null
                     });
                 }
                 this.directChat.onMessageReceived(msg);
@@ -381,7 +417,11 @@ class Peer extends EventEmitter {
             case 'ACK':
                 if (msg.seq !== undefined) {
                     this.messageQueue.onAck(msg.seq, msg.from);
-                    this.emit('message-ack', { seq: msg.seq, from: msg.from }); // Báo cho UI để chuyển ✔️✔️
+                    this.emit('message-ack', {
+                        seq: msg.seq,
+                        from: msg.from,
+                        clientMsgId: msg.clientMsgId || null
+                    }); // Báo cho UI để chuyển ✔️✔️ (kể cả tin gửi offline được giao sau)
                 }
                 break;
             case 'LEAVE':
@@ -406,11 +446,9 @@ class Peer extends EventEmitter {
     startCheckStalePeers() {
         this.staleCheckTimer = setInterval(() => {
             const now = Date.now();
-            // Lấy danh sách để in log debug
-            const peerIds = Array.from(this.peerTimestamps.keys());
-            // logger.info(`[DEBUG] Đang quét nhịp tim của ${peerIds.length} người... (${peerIds.join(', ')})`);
-
-            for (const [peerId, lastSeen] of this.peerTimestamps.entries()) {
+            for (const peerId of Array.from(this.onlinePeers)) {
+                const lastSeen = this.peerTimestamps.get(peerId);
+                if (!lastSeen) continue;
                 const source = this.peerSources.get(peerId) || '';
                 const hasDirectSocket = this.tcpHandler.activeConnections.has(peerId);
                 if (source.startsWith('BOOTSTRAP') && this.bootstrapClient.connected && !hasDirectSocket) {
@@ -430,10 +468,8 @@ class Peer extends EventEmitter {
     onPeerDisconnect(peerId) {
         if (this.isShuttingDown) return; // Đang tắt máy thì bỏ qua, không cần in log
 
-        if (this.knownPeers.has(peerId)) {
-            this.knownPeers.delete(peerId);
-            this.peerTimestamps.delete(peerId);
-            this.peerSources.delete(peerId);
+        if (this.onlinePeers.has(peerId)) {
+            this.onlinePeers.delete(peerId);
             this.groupChat.removePeerFromAllRooms(peerId); // Cập nhật trạng thái
             this.messageQueue.onPeerDisconnect(peerId); // Báo cho Queue hủy tin chưa gửi
             

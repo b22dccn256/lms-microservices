@@ -198,9 +198,9 @@ app.on('window-all-closed', () => {
 });
 
 // Lắng nghe IPC từ UI (invoke)
-ipcMain.handle('send-dm', async (event, peerId, text) => {
+ipcMain.handle('send-dm', async (event, peerId, text, clientMsgId) => {
     if (!node) return false;
-    const success = await node.directChat.send(peerId, text);
+    const success = await node.directChat.send(peerId, text, { clientMsgId });
     return success;
 });
 
@@ -246,6 +246,7 @@ ipcMain.handle('get-users', (event) => {
     if (!node) return [];
     return Array.from(node.knownPeers).map(peerId => ({
         id: peerId,
+        status: node.onlinePeers.has(peerId) ? 'online' : 'offline',
         lastSeen: node.peerTimestamps.get(peerId) || null
     }));
 });

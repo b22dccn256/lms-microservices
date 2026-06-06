@@ -7,7 +7,7 @@ class DirectChat {
     }
 
     // Target 1: Gửi tin nhắn trực tiếp giữa 2 peer (Sử dụng Message Queue)
-    async send(targetPeerId, text) {
+    async send(targetPeerId, text, options = {}) {
         // [ĐÃ SỬA CHUẨN P2P] Không kiểm tra bootstrap server trước khi gửi
         // if (!this.peer.isBootstrapAlive) {
         //     logger.error('⛔ Không thể gửi tin nhắn: Bootstrap server đang offline.');
@@ -33,7 +33,8 @@ class DirectChat {
         const message = {
             type: 'DIRECT_CHAT',
             from: this.peer.id,
-            payload: { encrypted }
+            payload: { encrypted },
+            clientMsgId: options.clientMsgId || null
         };
 
         try {
